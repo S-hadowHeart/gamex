@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Screen → .m3u8</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --muted:#666; --card:#f4f4f5; --accent:#2563eb; --danger:#dc2626; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111; --fg:#eee; --muted:#999; --card:#1c1c1e; --accent:#3b82f6; --danger:#ef4444; }
+  }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px; }
+  h1 { font-size:1.3rem; margin:0 0 16px; }
+  video { width:100%; background:#000; border-radius:8px; aspect-ratio:16/9; }
+  .row { display:flex; gap:8px; margin:12px 0; flex-wrap:wrap; }
+  button { padding:10px 16px; border:0; border-radius:8px; font-size:1rem; cursor:pointer; background:var(--accent); color:#fff; }
+  button.stop { background:var(--danger); }
+  button:disabled { opacity:.4; cursor:default; }
+  .card { background:var(--card); border-radius:8px; padding:12px; margin-top:12px; word-break:break-all; }
+  .muted { color:var(--muted); font-size:.9rem; }
+  code { font-size:.95rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Screen share → HLS (.m3u8)</h1>
+  <video id="preview" muted autoplay playsinline></video>
+  <div class="row">
+    <button id="start">Start sharing</button>
+    <button id="stop" class="stop" disabled>Stop</button>
+  </div>
+  <div id="status" class="muted">Idle.</div>
+  <div class="card">
+    <div class="muted">Paste this into your media player:</div>
+    <code id="url"></code>
+    <div class="row"><button id="copy">Copy URL</button></div>
+    <div class="muted">If the player is on another device, replace "localhost" with this computer's LAN IP.</div>
+  </div>
+  <p class="muted">Tip: in Chrome choose a <b>Tab</b> and tick <b>Share tab audio</b>. Sharing the whole screen only includes audio on Windows.</p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const preview = $('preview'), statusEl = $('status');
+const url = `${location.protocol}//${location.host}/hls/stream.m3u8`;
+$('url').textContent = url;
+$('copy').onclick = () => navigator.clipboard.writeText(url);
+
+let stream, recorder, ws;
+
+function pickMime() {
+  const types = ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+  return types.find((t) => MediaRecorder.isTypeSupported(t));
+}
+
+$('start').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 30 },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+  } catch (e) {
+    statusEl.textContent = 'Share cancelled.';
+    return;
+  }
+  preview.srcObject = stream;
+  const hasAudio = stream.getAudioTracks().length > 0;
+
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ingest`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    const mimeType = pickMime();
+    ws.send(JSON.stringify({ codec: /h264/i.test(mimeType) ? 'h264' : 'vp8' }));
+    recorder = new MediaRecorder(stream, {
+      mimeType,
+      videoBitsPerSecond: 3_000_000,
+      audioBitsPerSecond: 128_000,
+    });
+    recorder.ondataavailable = async (e) => {
+      if (e.data.size && ws.readyState === 1) ws.send(await e.data.arrayBuffer());
+    };
+    recorder.start(500);
+    $('start').disabled = true;
+    $('stop').disabled = false;
+    statusEl.textContent = hasAudio
+      ? 'Live. Give it ~10 seconds before the player can start.'
+      : 'Live, but NO audio was captured (tick "Share tab audio").';
+  };
+  ws.onclose = (e) => {
+    stop();
+    if (e.reason) statusEl.textContent = e.reason;
+  };
+  stream.getVideoTracks()[0].onended = stop;
+};
+
+function stop() {
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ws && ws.readyState <= 1) ws.close();
+  preview.srcObject = null;
+  $('start').disabled = false;
+  $('stop').disabled = true;
+  if (!statusEl.textContent.startsWith('Another')) statusEl.textContent = 'Stopped.';
+}
+$('stop').onclick = stop;
+</script>
+</body>
+</html>
